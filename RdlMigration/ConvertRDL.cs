@@ -36,6 +36,271 @@ namespace RdlMigration
         public Queue<string> reportPaths = new Queue<string>();
 
         /// <summary>
+        /// Converts a local .rdl file (or folder of .rdl files) to Power BI compatible format
+        /// and saves the results to <paramref name="outputFolder"/>.
+        /// No SSRS or Power BI connection is required — run the output files through the
+        /// Power BI service manually (Upload → Browse for a file → select the .rdl).
+        /// </summary>
+        /// <remarks>
+        /// Shared data source references are resolved by looking for a companion .rds file
+        /// with the same base name in the same directory as the .rdl.
+        /// Shared dataset references are resolved by looking for a companion .rsd file
+        /// with the same base name in the same directory as the .rdl.
+        /// Embedded data sources and datasets that are already in the .rdl are left as-is.
+        /// </remarks>
+        public void ConvertLocalFolder(string inputFolder, string outputFolder)
+        {
+            rootFolder = inputFolder;
+            if (!Directory.Exists(outputFolder))
+                Directory.CreateDirectory(outputFolder);
+
+            var rdlFiles = Directory.GetFiles(inputFolder, "*" + ReportFileExtension, SearchOption.TopDirectoryOnly);
+            Console.WriteLine($"Found {rdlFiles.Length} reports to convert");
+
+            foreach (var filePath in rdlFiles)
+                reportNameMap.TryAdd(Path.GetFileNameWithoutExtension(filePath), 1);
+
+            foreach (var filePath in rdlFiles)
+                reportPaths.Enqueue(filePath);
+
+            ProcessLocalQueue(outputFolder);
+        }
+
+        /// <summary>
+        /// Converts a single local .rdl file to Power BI compatible format and saves the
+        /// result to <paramref name="outputFolder"/>.  Any subreports discovered in the file
+        /// are also converted if matching .rdl files exist in the same directory.
+        /// No SSRS or Power BI connection is required.
+        /// </summary>
+        /// <returns>The full path of the converted output file, or null on failure.</returns>
+        public string ConvertLocalFile(string inputPath, string outputFolder)
+        {
+            rootFolder = Path.GetDirectoryName(inputPath);
+            if (!Directory.Exists(outputFolder))
+                Directory.CreateDirectory(outputFolder);
+
+            reportNameMap.TryAdd(Path.GetFileNameWithoutExtension(inputPath), 1);
+            reportPaths.Enqueue(inputPath);
+            ProcessLocalQueue(outputFolder);
+            return Path.Combine(outputFolder, Path.GetFileNameWithoutExtension(inputPath) + ReportFileExtension);
+        }
+
+        private void ProcessLocalQueue(string outputFolder)
+        {
+            while (reportPaths.Count > 0)
+            {
+                string reportPath = reportPaths.Dequeue();
+                ConvertAndSaveLocalFile(reportPath, outputFolder);
+            }
+        }
+
+        private void ConvertAndSaveLocalFile(string inputPath, string outputFolder)
+        {
+            string reportName = Path.GetFileNameWithoutExtension(inputPath);
+            Trace($"Processing: {reportName}");
+            try
+            {
+                string inputDir = Path.GetDirectoryName(inputPath);
+                DataSource[] dataSources = GetLocalDataSources(inputPath, inputDir);
+                var dataSetMap = GetLocalDataSetMap(inputPath, inputDir);
+
+                XDocument doc = XDocument.Load(inputPath);
+                string outputFileName = Path.Combine(outputFolder, reportName + ReportFileExtension);
+
+                ConvertFileWithDataSet(inputPath, doc, dataSetMap);
+                ConvertFileWithDataSource(doc, dataSources);
+                DiscoverLocalSubreports(doc, inputDir).ForEach(reportPaths.Enqueue);
+                OriginTagging.Ensure(doc);
+                doc.Save(outputFileName);
+
+                Trace($"SUCCESS: {reportName} -> {outputFileName}");
+            }
+            catch (Exception e)
+            {
+                Trace($"FAILED: {reportName} {e.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Reads the shared data source references from the .rdl and resolves each one by
+        /// looking for a companion .rds file in <paramref name="inputDir"/>.
+        /// Embedded data sources (already containing &lt;ConnectionProperties&gt;) are left
+        /// in the document and are NOT returned here — they do not need re-embedding.
+        /// </summary>
+        private DataSource[] GetLocalDataSources(string rdlPath, string inputDir)
+        {
+            XDocument doc = XDocument.Load(rdlPath);
+            XNamespace ns = doc.Root.Name.Namespace;
+            var results = new List<DataSource>();
+
+            var dataSourcesEl = doc.Descendants(ns + DataSourceConstants.DataSources).FirstOrDefault();
+            if (dataSourcesEl == null)
+                return results.ToArray();
+
+            foreach (var dsEl in dataSourcesEl.Elements())
+            {
+                string name = dsEl.Attribute("Name")?.Value;
+                if (string.IsNullOrEmpty(name)) continue;
+
+                // Only shared references need resolving; embedded sources stay as-is.
+                var dsRefEl = dsEl.Element(ns + DataSourceConstants.DataSourceReference);
+                if (dsRefEl == null) continue;
+
+                string refPath = dsRefEl.Value;
+                string rdsFileName = Path.GetFileNameWithoutExtension(refPath) + DataSourceFileExtension;
+                string rdsPath = Path.Combine(inputDir, rdsFileName);
+
+                if (File.Exists(rdsPath))
+                {
+                    DataSourceDefinition def = ParseLocalRdsFile(rdsPath);
+                    if (def != null)
+                        results.Add(new DataSource { Name = name, Item = def });
+                    else
+                        Trace($"WARNING: Could not parse data source file: {rdsPath}");
+                }
+                else
+                {
+                    Trace($"WARNING: Shared data source '{refPath}' not found as local .rds file. Looked for: {rdsPath}");
+                }
+            }
+
+            return results.ToArray();
+        }
+
+        private DataSourceDefinition ParseLocalRdsFile(string rdsPath)
+        {
+            try
+            {
+                XDocument doc = XDocument.Load(rdsPath);
+                // .rds structure: <DataSourceDefinition ...> or wrapped in a root element
+                var defEl = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == DataSourceConstants.DataSourceDefinition);
+                if (defEl == null) return null;
+
+                var def = new DataSourceDefinition
+                {
+                    Extension = defEl.Elements().FirstOrDefault(e => e.Name.LocalName == DataSourceConstants.Extension)?.Value
+                                ?? DataSourceConstants.SQL,
+                    ConnectString = defEl.Elements().FirstOrDefault(e => e.Name.LocalName == DataSourceConstants.ConnectString)?.Value
+                                    ?? string.Empty,
+                    CredentialRetrieval = CredentialRetrievalEnum.None
+                };
+
+                string credStr = defEl.Elements().FirstOrDefault(e => e.Name.LocalName == DataSourceConstants.CredentialRetrieval)?.Value;
+                if (credStr != null && Enum.TryParse(credStr, out CredentialRetrievalEnum cred))
+                    def.CredentialRetrieval = cred;
+
+                return def;
+            }
+            catch (Exception e)
+            {
+                Trace($"WARNING: Failed to parse .rds file '{rdsPath}': {e.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Reads the shared dataset references from the .rdl and resolves each one by looking
+        /// for a companion .rsd file in <paramref name="inputDir"/>.
+        /// </summary>
+        private Dictionary<DataSetReferenceNamePair, XElement> GetLocalDataSetMap(string rdlPath, string inputDir)
+        {
+            var map = new Dictionary<DataSetReferenceNamePair, XElement>();
+            XDocument doc = XDocument.Load(rdlPath);
+            XNamespace ns = doc.Root.Name.Namespace;
+
+            var dataSetsEl = doc.Descendants(ns + DataSetConstants.DataSets).FirstOrDefault();
+            if (dataSetsEl == null)
+                return map;
+
+            foreach (var dsEl in dataSetsEl.Elements())
+            {
+                string datasetName = dsEl.Attribute("Name")?.Value;
+                if (string.IsNullOrEmpty(datasetName)) continue;
+
+                var sharedRef = dsEl.Descendants(ns + DataSetConstants.SharedDataSetReference).FirstOrDefault();
+                if (sharedRef == null) continue;
+
+                string refPath = sharedRef.Value;
+                string rsdFileName = Path.GetFileNameWithoutExtension(refPath) + DataSetFileExtension;
+                string rsdPath = Path.Combine(inputDir, rsdFileName);
+
+                if (File.Exists(rsdPath))
+                {
+                    XElement dataSetNode = ParseLocalRsdFile(rsdPath);
+                    if (dataSetNode != null)
+                    {
+                        var key = new DataSetReferenceNamePair(rdlPath, datasetName);
+                        if (!map.ContainsKey(key))
+                            map.Add(key, dataSetNode);
+                    }
+                    else
+                    {
+                        Trace($"WARNING: Could not parse dataset file: {rsdPath}");
+                    }
+                }
+                else
+                {
+                    Trace($"WARNING: Shared dataset '{refPath}' not found as local .rsd file. Looked for: {rsdPath}");
+                }
+            }
+
+            return map;
+        }
+
+        private XElement ParseLocalRsdFile(string rsdPath)
+        {
+            try
+            {
+                // .rsd structure: <SharedDataSet ...><DataSet ...>...</DataSet></SharedDataSet>
+                XElement root = XElement.Load(rsdPath);
+                return root.Elements().FirstOrDefault(e => e.Name.LocalName == DataSetConstants.DataSet);
+            }
+            catch (Exception e)
+            {
+                Trace($"WARNING: Failed to parse .rsd file '{rsdPath}': {e.Message}");
+                return null;
+            }
+        }
+
+        private List<string> DiscoverLocalSubreports(XDocument doc, string inputDir)
+        {
+            var subreports = doc.Descendants(doc.Root.Name.Namespace + "Subreport");
+            var subreportPaths = new List<string>();
+
+            foreach (XElement subreport in subreports)
+            {
+                var reportNameEl = subreport.Descendants().FirstOrDefault(x => x.Name.LocalName == "ReportName");
+                if (reportNameEl == null) continue;
+
+                string subreportName = reportNameEl.Value;
+                // subreportName may be a relative path like "Subreports/MyReport" — take only the file name
+                string fileName = Path.GetFileName(subreportName);
+                if (string.IsNullOrEmpty(Path.GetExtension(fileName)))
+                    fileName += ReportFileExtension;
+
+                string localPath = Path.Combine(inputDir, fileName);
+                if (!File.Exists(localPath))
+                {
+                    Trace($"SUBREPORT: '{subreportName}' not found locally. Looked for: {localPath}");
+                    continue;
+                }
+
+                string cleanName = Path.GetFileNameWithoutExtension(localPath);
+                if (reportNameMap.TryAdd(cleanName, 1))
+                {
+                    subreportPaths.Add(localPath);
+                    Trace($"SUBREPORT: Queuing subreport from {localPath}");
+                }
+                else
+                {
+                    Trace($"CONFLICT: Subreport '{cleanName}' has already been processed");
+                }
+            }
+
+            return subreportPaths;
+        }
+
+        /// <summary>
         /// Takes a folder of reports, convert them and upload them to PBI workspace.
         /// </summary>
         /// <param name="urlEndPoint">the end point of report server.</param>
