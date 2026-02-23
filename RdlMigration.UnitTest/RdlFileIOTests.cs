@@ -4,10 +4,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Threading;
-using Microsoft.PowerBI.Api.V2;
-using Microsoft.PowerBI.Api.V2.Models;
-using Microsoft.Rest;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
 using RdlMigration.ReportServerApi;

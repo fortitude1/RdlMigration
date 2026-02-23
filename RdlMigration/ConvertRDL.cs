@@ -9,8 +9,8 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Xml.Linq;
-using Microsoft.PowerBI.Api.V2.Models;
-using Microsoft.Rest;
+using Azure;
+using Microsoft.PowerBI.Api.Models;
 using Newtonsoft.Json.Linq;
 using RdlMigration.ReportServerApi;
 using static RdlMigration.ElementNameConstants;
@@ -110,33 +110,9 @@ namespace RdlMigration
 
                     Trace($"SUCCESS : {reportName}  The file is successfully uploaded");
                 }
-                catch (HttpOperationException httpException)
+                catch (RequestFailedException httpException)
                 {
-                    string errorMessage;
-                    string requestId = String.Empty;
-                    if (httpException?.Response?.Headers.ContainsKey("RequestId") == true)
-                    {
-                        requestId = httpException.Response.Headers["RequestId"].First();
-                    }
-
-                    if (httpException.Response.Headers.TryGetValue("X-PowerBI-Error-Details", out IEnumerable<string> returnedJsonStr))
-                    {
-                        if (returnedJsonStr.Count() != 1)
-                        {
-                            Trace($"FAILED TO UPLOAD : {reportName} RequestId:{requestId} {httpException.Message}");
-                        }
-                        else
-                        {
-                            string jsonString = returnedJsonStr.First();
-                            var returnedJsonDetail = JObject.Parse(jsonString);
-                            errorMessage = returnedJsonDetail["error"]?["code"]?.Value<string>() ?? jsonString;
-                            Trace($"FAILED TO UPLOAD :  {reportName} RequestId:{requestId} {errorMessage}");
-                        }
-                    }
-                    else
-                    {
-                        Trace($"FAILED TO UPLOAD : {reportName} RequestId:{requestId} {httpException.Message}");
-                    }
+                    Trace($"FAILED TO UPLOAD : {reportName} {httpException.Message}");
                 }
                 catch (Exception e)
                 {
